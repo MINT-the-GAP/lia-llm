@@ -13,15 +13,27 @@ attribute:   [lia-llm: Quellen und Lizenzen](https://github.com/MINT-the-GAP/lia
 
 @LLMQuiz_
 <script output="lia-llm-result-@0">
-window.LiaLLM.runQuiz("@0", `@'1`, `@'2`, window.LiaLLM.getQuizReference("@0"), `@'input`, send)
+window.LiaLLM?.runQuiz("@0", `@'1`, `@'2`, undefined, `@'input`, send) ?? "LIA: stop"
 </script>
 <lia-llm-load-overlay-host></lia-llm-load-overlay-host>
 <lia-llm-textarea-host hidden></lia-llm-textarea-host>
 <lia-llm-quiz-use id="lia-llm-quiz-@0" hidden></lia-llm-quiz-use>
 <lia-llm-activity id="lia-llm-activity-@0" hidden></lia-llm-activity>
 <lia-llm-feedback id="lia-llm-feedback-@0"></lia-llm-feedback>
+<script run-once modify="false">
+const references = window.__liaLlmQuizReferences ??= Object.create(null)
+references["@0"] = `@'3`
+"LIA: stop"
+</script>
 <script style="display:block" modify="false">
-window.LiaLLM.renderQuizSolution("@0", `@'1`, `@'3`, "@input(`lia-llm-result-@0`)", send)
+const render = () => window.LiaLLM.renderQuizSolution("@0", `@'1`, undefined, "@input(`lia-llm-result-@0`)", send)
+if (window.LiaLLM) render()
+else {
+  const host = document.getElementById("lia-llm-quiz-@0")
+  customElements.whenDefined("lia-llm-quiz-use").then(() => {
+    if (host?.isConnected) render()
+  })
+}
 </script>
 @end
 -->
@@ -883,13 +895,12 @@ Der reproduzierbare Cold-/Neustart-/Offline-Härtetest samt Schulnetzbedingungen
 
 Seit Version 0.6.6 übergibt `@LLMQuiz_` nur noch die Quizdaten und LiaScripts `send`
 an die gemeinsame Runtime in `src/quiz-runtime.ts` (gebündelt in `dist/index.js`).
-Seit Version 0.7.0 registriert die reaktive Lösungsanzeige den vollständigen Referenztext bereits
-beim Rendern. Der Prüfen-Ablauf liest danach dieselbe Kopie aus der Runtime, während die Anzeige
-LiaScripts nativen `resolved`-Zustand beobachtet. Dadurch funktioniert Auflösen ohne vorherige
-Modellprüfung, während weder die Steuerlogik noch zwei Kopien der Referenz in jeden Codeblock
-expandiert werden; die öffentliche Syntax bleibt unverändert. Der Browser-Regressions-Test mit
-sechs langen Aufgaben auf einer Folie
-und dem unveränderten Wochenaufgabenkurs ist in
+Ein eigenes Makroskript registriert den Referenztext pro Quiz beim Rendern der Folie. Die
+gemeinsame Runtime verwendet diese Referenz zum Prüfen und für die Lösungsanzeige. Ein Klick
+auf **Prüfen** vor dem Laden der Runtime zählt als neutraler Abbruch. Die Anzeige beobachtet
+auch LiaScripts nativen `resolved`-Zustand, damit **Auflösen** die Musterlösung direkt zeigt.
+Der Browser-Regressions-Test umfasst den Kaltstart mit zwei Quizzen auf der ersten Folie,
+sechs lange Aufgaben auf einer Folie und den unveränderten Wochenaufgabenkurs. Er ist in
 [`test/QUIZ-RUNTIME.md`](test/QUIZ-RUNTIME.md) beschrieben.
 
 ## Probieraufgabe

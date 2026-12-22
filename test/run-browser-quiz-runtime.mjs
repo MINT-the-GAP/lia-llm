@@ -11,6 +11,8 @@ const viewer = "https://liascript.github.io/course/"
 const templateBase = "https://raw.githubusercontent.com/MINT-the-GAP/lia-llm/main/"
 const course = "https://raw.githubusercontent.com/MINT-the-GAP/Wochenaufgabe/main/5/Deutsch/Lia5_03.md"
 const fixture = templateBase + "test/fixtures/quiz-runtime.md"
+const coldStartFixture = templateBase + "test/fixtures/quiz-runtime-cold-start.md"
+const bundleUrl = templateBase + "dist/index.js"
 const timeout = Number(process.env.LIA_LLM_QUIZ_TIMEOUT_MS || 90_000)
 const selected = (process.env.LIA_LLM_QUIZ_BROWSERS || "chromium,firefox").split(",")
 const iphone = devices["iPhone 13"]
@@ -81,6 +83,54 @@ function installEvaluatorStub() {
       }
     },
   })
+}
+
+async function runColdStartInteractions(page, result, loadBundle) {
+  const references = [
+    "Eis hat eine geringere Dichte als flüssiges Wasser.",
+    "Beim Verdampfen geht Wasser vom flüssigen in den gasförmigen Zustand über.",
+  ]
+  const heading = page.getByRole("heading", { name: "LLMQuiz-Kaltstart", exact: true })
+  const inputs = page.locator("input.lia-quiz__input")
+  const checks = page.locator(".lia-quiz__check")
+  await heading.waitFor({ timeout })
+  assert.equal(await inputs.count(), 2)
+  assert.equal(await page.evaluate(() => typeof window.LiaLLM), "undefined")
+
+  // An early check must leave the native quiz open and record no failed attempt.
+  await inputs.first().fill("Eis schwimmt, weil es eine geringere Dichte besitzt.")
+  await checks.first().click()
+  const assertNoQuizErrors = async () => assert.doesNotMatch(
+    await page.locator("main.lia-slide__content").innerText(),
+    /Quiz-Referenz|renderQuizSolution|(?:Type|Reference)Error/u,
+  )
+  await assertNoQuizErrors()
+  await loadBundle()
+  const areas = page.locator("lia-llm-textarea-host textarea")
+  await areas.first().waitFor({ timeout })
+  assert.equal(await inputs.first().evaluate(input =>
+    input.closest(".lia-quiz").classList.contains("open") && !input.classList.contains("is-failure"),
+  ), true)
+  assert.equal(await page.evaluate(() => window.__quizRegression.calls.length), 0)
+  for (const [index, reference] of references.entries()) {
+    await areas.nth(index).fill(reference)
+    await checks.nth(index).click()
+    await page.waitForFunction(count => window.__quizRegression.calls.length === count, index + 1, { timeout: 5000 })
+    assert.equal(await page.evaluate(i => window.__quizRegression.calls[i].request.reference, index), reference)
+    await page.getByText(reference, { exact: true }).waitFor({ timeout: 5000 })
+    await assertNoQuizErrors()
+  }
+  await page.evaluate(() => { window.location.hash = "2" })
+  await page.getByRole("heading", { name: "Zweite Folie", exact: true }).waitFor()
+  await page.evaluate(() => { window.location.hash = "1" })
+  await heading.waitFor()
+  for (const reference of references) {
+    await page.getByText(reference, { exact: true }).waitFor({ timeout: 5000 })
+  }
+  assert.equal(await page.evaluate(() => window.__quizRegression.calls.length), 2)
+  await assertNoQuizErrors()
+  result.interactions = ["first-slide checks use their own reference after delayed bundle load; solved references return on revisit"]
+  console.log("  PASS " + result.interactions[0])
 }
 
 async function runInteractions(page, result, mobile = false) {
@@ -357,11 +407,12 @@ async function main() {
   report.expectedVersion = packageVersion
   const bundle = await readFile(path.join(root, "dist/index.js"))
   const fixtureSource = await readFile(path.join(root, "test/fixtures/quiz-runtime" + (process.env.LIA_LLM_QUIZ_EXTREME === "1" ? "" : "-representative") + ".md"), "utf8")
+  const coldStartSource = await readFile(new URL("./fixtures/quiz-runtime-cold-start.md", import.meta.url), "utf8")
   const adapter = readme.match(/(?:^|\n)@LLMQuiz_\r?\n([\s\S]*?)\r?\n@end/)[1]
   await mkdir(path.join(root, "test-results"), { recursive: true })
   report.adapterBytes = Buffer.byteLength(adapter)
   assert.ok(report.adapterBytes < 2_000, "Macro body exceeds 2,000 bytes; runtime logic must not be copied into each quiz")
-  assert.ok(!/AbortController|\.evaluate\(|new Map\(|\.then\(/u.test(adapter), "Quiz macro contains evaluator control flow")
+  assert.ok(!/AbortController|\.evaluate\(|new Map\(/u.test(adapter), "Quiz macro contains evaluator control flow")
   assert.equal((fixtureSource.match(/\x60\x60\x60text @LLMQuiz\(/gu) || []).length, 7)
   report.fixtureBytes = Buffer.byteLength(fixtureSource)
   for (const id of selected) {
@@ -374,6 +425,7 @@ async function main() {
       browser = await candidate.type.launch({ headless: true, ...candidate.launch })
       browserReport.version = browser.version()
       for (const scenario of [
+        { name: "first-slide-cold-start", url: coldStartFixture, slide: 1 },
         { name: "six-long-quizzes", url: fixture, slide: 2 },
         { name: "unchanged-weekly-course", url: course, slide: 3 },
       ].filter(scenario => !process.env.LIA_LLM_QUIZ_CASE || scenario.name === process.env.LIA_LLM_QUIZ_CASE)) {
@@ -386,13 +438,21 @@ async function main() {
         const result = { name: scenario.name, pageErrors: [], requests: [], consoleErrors: [] }
         browserReport.cases.push(result)
         let page
+        const coldStart = scenario.url === coldStartFixture
+        let bundleReleased = !coldStart
         try {
           await context.addInitScript(installEvaluatorStub)
           await context.route("**/MINT-the-GAP/lia-llm/**", async route => {
             const url = new URL(route.request().url())
             let body, contentType
             if (url.pathname.endsWith("/README.md")) { body = readme; contentType = "text/plain; charset=utf-8" }
-            else if (url.pathname.endsWith("/dist/index.js")) { body = bundle; contentType = "text/javascript; charset=utf-8" }
+            else if (url.pathname.endsWith("/dist/index.js")) {
+              // Complete the public viewer's resource handshake so it renders.
+              // The actual bundle is loaded only after both native quizzes appear.
+              body = bundleReleased ? bundle : ""
+              contentType = "text/javascript; charset=utf-8"
+            }
+            else if (url.href === coldStartFixture) { body = coldStartSource; contentType = "text/plain; charset=utf-8" }
             else if (url.href === fixture) { body = fixtureSource; contentType = "text/plain; charset=utf-8" }
             else return route.continue()
             result.requests.push(url.href)
@@ -410,6 +470,17 @@ async function main() {
             }
           })
           await page.goto(viewer + "?" + scenario.url + "#" + scenario.slide, { waitUntil: "domcontentloaded", timeout })
+          if (coldStart) {
+            await runColdStartInteractions(page, result, async () => {
+              assert.ok(result.requests.includes(bundleUrl), "Viewer did not request the bundle before rendering")
+              bundleReleased = true
+              await page.addScriptTag({ url: bundleUrl })
+            })
+            assert.equal(await page.evaluate(() => window.LiaLLM?.version), packageVersion)
+            assert.deepEqual(result.pageErrors, [], "Uncaught browser error during cold start")
+            result.status = "passed"
+            continue
+          }
           await Promise.race([parsingError, page.waitForFunction(() => document.querySelectorAll("lia-llm-textarea-host").length >= 6, null, { timeout })])
           await page.waitForFunction(() => [...document.querySelectorAll("lia-llm-textarea-host")].filter(host => !host.hidden && host.shadowRoot?.querySelector("textarea")).length >= 6, null, { timeout })
           result.textareas = await page.locator("lia-llm-textarea-host textarea:visible").count()

@@ -13519,12 +13519,12 @@ async function flushQuizRuntime(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0))
 }
 
-test("LLMQuiz registers one reference at render time for checking and native solutions", () => {
+test("LLMQuiz registers one reference before checking or rendering the solution", () => {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8")
   const macro = readme.match(/\n@LLMQuiz_\n([\s\S]*?)\n@end/u)?.[1]
   assert.ok(macro)
   const scripts = [...macro.matchAll(/<script[^>]*>\n([\s\S]*?)\n<\/script>/gu)]
-  assert.equal(scripts.length, 2)
+  assert.equal(scripts.length, 3)
   const options = "0.55;coverage=0.8;assessmentengine=quality;solution=1"
   const question = "Erkl?re `Begriff`, ${nichtAusf?hren}, \ und Zeilen.\nZweite Zeile."
   const reference = "<!-- lia-llm:criterion -->\n" + "Eine ausf?hrliche Aussage. ".repeat(200)
@@ -13556,28 +13556,21 @@ test("LLMQuiz registers one reference at render time for checking and native sol
   assert.doesNotMatch(longExpansion, /new AbortController|Promise\.resolve|\.evaluate\(/u)
   const calls: unknown[][] = []
   const solutionCalls: unknown[][] = []
-  const references = new Map<string, string>()
   const send = {}
   const api = {
-    getQuizReferenceOrEmpty: (id: string) => references.get(id) ?? "",
-    getQuizReference: (id: string) => {
-      const value = references.get(id)
-      if (value === undefined) throw new Error("missing reference")
-      return value
-    },
-    registerQuizReference: (id: string, value: string) => {
-      references.set(id, value)
-    },
     runQuiz: (...args: unknown[]) => {
       calls.push(args)
       return "LIA: wait"
     },
     renderQuizSolution: (...args: unknown[]) => {
-      references.set(args[0] as string, args[2] as string)
       solutionCalls.push(args)
     },
   }
-  for (const script of [scripts[1]!, scripts[0]!]) {
+  const scope: {
+    LiaLLM?: typeof api
+    __liaLlmQuizReferences?: Record<string, string>
+  } = {}
+  const execute = (script: RegExpMatchArray) => {
     assert.ok(Buffer.byteLength(script[1]!, "utf8") < 450)
     const executable = script[1]!
       .replace('"@input(`lia-llm-result-@0`)"', '"true"')
@@ -13587,10 +13580,21 @@ test("LLMQuiz registers one reference at render time for checking and native sol
       .replaceAll("`@'input`", JSON.stringify(input))
       .replaceAll("@0", "adapter-id")
     assert.doesNotMatch(executable, /@(?:input|'[123])/u)
-    new Function("window", "send", executable)({ LiaLLM: api }, send)
+    return new Function("window", "send", "source", "return eval(source)")(
+      scope, send, executable,
+    )
   }
-  assert.deepEqual(calls, [["adapter-id", options, question, reference, input, send]])
-  assert.deepEqual(solutionCalls, [["adapter-id", options, reference, "true", send]])
+  assert.equal(execute(scripts[1]!), "LIA: stop")
+  assert.equal(scope.__liaLlmQuizReferences?.["adapter-id"], reference)
+  assert.equal(execute(scripts[0]!), "LIA: stop")
+  assert.deepEqual(calls, [])
+
+  scope.LiaLLM = api
+  assert.equal(execute(scripts[0]!), "LIA: wait")
+  assert.deepEqual(calls, [["adapter-id", options, question, undefined, input, send]])
+  assert.deepEqual(solutionCalls, [])
+  execute(scripts[2]!)
+  assert.deepEqual(solutionCalls, [["adapter-id", options, undefined, "true", send]])
 })
 
 test("LLMQuiz solution renderer retains a supplied reference even with solution=0", () => {
@@ -13602,6 +13606,12 @@ test("LLMQuiz solution renderer retains a supplied reference even with solution=
   }
   assert.throws(() => getQuizReference(probe.id), /noch nicht initialisiert/u)
   assert.equal(getQuizReferenceOrEmpty(probe.id), "")
+  assert.equal(
+    runQuiz(probe.api, probe.id, "0.66", "Die Frage?", undefined, "Eine ausführliche Antwort.", probe.send),
+    "LIA: stop",
+  )
+  assert.deepEqual(probe.sent, [])
+  assert.deepEqual(probe.requests, [])
   renderQuizSolution(probe.api, probe.id, "0.66;solution=0", "", "", send)
   assert.throws(() => getQuizReference(probe.id), /noch nicht initialisiert/u)
   registerQuizReference(probe.id, "Vorab registrierte Referenz.")

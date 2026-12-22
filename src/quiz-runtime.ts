@@ -12,6 +12,7 @@ import type {
 } from "./types.ts"
 
 interface QuizRuntimeGlobal {
+  __liaLlmQuizReferences?: Partial<Record<string, string>>
   __liaLlmLastQuizCheckActivation?: { button: HTMLButtonElement; observedAt: number }
   __liaLlmActiveQuizRuns?: Map<string, () => void>
 }
@@ -19,23 +20,24 @@ interface QuizRuntimeGlobal {
 // Keep the completed session alive for the optional language check. A new
 // attempt, LiaScript stop/reset, or a disconnected quiz retires it as well.
 const quizSessions = new Map<string, () => void>()
-const quizReferences = new Map<string, string>()
+// The macro's setup script can populate this registry before the bundle runs.
+const root = globalThis as typeof globalThis & QuizRuntimeGlobal
+const quizReferences: Partial<Record<string, string>> =
+  root.__liaLlmQuizReferences ??= Object.create(null)
 const quizSolutionObservers = new Map<string, MutationObserver>()
 
 export function registerQuizReference(id: string, referenceSource: string): void {
   const normalizedId = id.trim()
   if (!normalizedId) throw new Error("Die Quiz-ID darf nicht leer sein.")
-  quizReferences.set(normalizedId, referenceSource)
+  quizReferences[normalizedId] = referenceSource
 }
 
-// The lightweight macro adapter registers authored source while rendering.
-// The validator also refreshes it before starting any asynchronous work.
 export function getQuizReferenceOrEmpty(id: string): string {
-  return quizReferences.get(id) ?? ""
+  return quizReferences[id] ?? ""
 }
 
 export function getQuizReference(id: string): string {
-  const source = quizReferences.get(id)
+  const source = quizReferences[id]
   if (source === undefined) {
     throw new Error("Die Quiz-Referenz wurde noch nicht initialisiert.")
   }
@@ -54,13 +56,13 @@ export function runQuiz(
   id: string,
   optionSource: string,
   question: string,
-  referenceSource: string,
+  referenceSource: string | undefined,
   input: string,
   send: LiaQuizSend,
-): "LIA: wait" {
-  registerQuizReference(id, referenceSource)
-  const root = (typeof window === "undefined" ? globalThis : window) as
-    typeof globalThis & QuizRuntimeGlobal
+): "LIA: wait" | "LIA: stop" {
+  const reference = referenceSource ?? quizReferences[id]
+  if (reference === undefined) return "LIA: stop"
+  if (referenceSource !== undefined) registerQuizReference(id, referenceSource)
   const feedbackId = `lia-llm-feedback-${id}`
   const activityId = `lia-llm-activity-${id}`
   const solutionVariantId = `lia-llm-solution-variant-${id}`
@@ -269,7 +271,7 @@ export function runQuiz(
 
       const options = api.parseMacroOptions(optionSource)
       quizOptions = options
-      criteriaBlock = api.parseCriteriaBlock(referenceSource) ?? null
+      criteriaBlock = api.parseCriteriaBlock(reference) ?? null
       if (options.coverage !== undefined && !criteriaBlock) {
         throw new Error(
           "Die Option coverage ist nur mit einem Kriterienblock zulässig."
@@ -289,7 +291,7 @@ export function runQuiz(
           : {})
       }
       referenceVariants = api.parseReferenceVariants(
-        criteriaBlock?.reference ?? referenceSource
+        criteriaBlock?.reference ?? reference
       )
       feedbackEnabled = options.feedback
       if (criteriaBlock && options.operator) {
@@ -431,19 +433,20 @@ export function renderQuizSolution(
   api: LiaLLMApi,
   id: string,
   optionSource: string,
-  referenceSource: string,
+  referenceSource: string | undefined,
   solutionResult: string,
   send: LiaQuizSolutionSend,
 ): void {
-  if (!referenceSource) {
+  const reference = referenceSource ?? quizReferences[id]
+  if (!reference) {
     send.clear()
     return
   }
-  registerQuizReference(id, referenceSource)
+  if (referenceSource !== undefined) registerQuizReference(id, referenceSource)
   const solutionOptions = api?.parseMacroOptions?.(optionSource)
   const solutionVariantId = `lia-llm-solution-variant-${id}`
   const solutionCriteriaBlock =
-    api?.parseCriteriaBlock?.(referenceSource)
+    api?.parseCriteriaBlock?.(reference)
   const resultSeparator =
     "\n\n<lia-llm-result-separator></lia-llm-result-separator>"
   const host = typeof document === "undefined"
@@ -474,7 +477,7 @@ export function renderQuizSolution(
     if ((revealed || resolved) && solutionOptions?.solution) {
       const solutionReferenceVariants =
         api.parseReferenceVariants(
-          solutionCriteriaBlock?.reference ?? referenceSource
+          solutionCriteriaBlock?.reference ?? reference
         )
       const storedReferenceIndex =
         api?.getSolutionVariant?.(solutionVariantId)

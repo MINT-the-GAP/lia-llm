@@ -545,14 +545,14 @@ export interface LiaLLMApi {
     id: string,
     options: string,
     question: string,
-    reference: string,
+    reference: string | undefined,
     input: string,
     send: LiaQuizSend,
-  ): "LIA: wait"
+  ): "LIA: wait" | "LIA: stop"
   renderQuizSolution(
     id: string,
     options: string,
-    reference: string,
+    reference: string | undefined,
     result: string,
     send: LiaQuizSolutionSend,
   ): void
